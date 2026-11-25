@@ -1,0 +1,289 @@
+# The link harness and the link test core. Everything built, and every
+# run's output, goes under BUILD_DIR. check runs each scenario six times:
+# first, again, in reversed pick order, in a shuffled one, from the first
+# run's mid state and rewound to it, each later run's trace, messages.log
+# and stuck.txt compared against the first run's. The from run must start
+# at the scenario's save mid line and not run that line again. The rewound
+# run must give the first run's trace and messages up to the scenario's
+# last frame, then from the save mid line on, and the first run's
+# checkpoint pictures. A scenario must save before its last frame, or the
+# rewound run would load where it saved. Where the scenario restarts its
+# ticks at a load, both runs' messages.log are compared without them.
+# An in_flight checkpoint, at the save frame, must list a message. In
+# spans_waiting and spans_membership, whose late-join step runs again,
+# console 0 must finish one frame a step; console 1 of spans_waiting must be
+# parked at the checkpoint named parked, and the checkpoints of
+# spans_membership must find consoles 1 and 2 inside a frame or at an edge
+# as its header says. In two_spans console 1 must finish 598 frames to
+# console 0's 600, and in spans_save_in_advance consoles 1 and 2 must be
+# parked at its checkpoints in_flight and last. Then each scenario in bad/
+# must exit 2 and each in fail/ exit 1, printing the error its "# error:"
+# line names, as must a truncated state, a state of another scenario and an
+# edited trace; each scenario in stale/ must pass its from run and fail its
+# rewound run in the same way.
+#
+# proof makes the six runs of one scenario that binds real cores, PROOF
+# (an absolute path), into BUILD_DIR/proof/<scenario>/, each BIND word
+# (NAME=<absolute file>, no spaces) a --path.
+
+LRC := ../../../libretro-common
+BUILD_DIR ?= build
+ifeq ($(strip $(BUILD_DIR)),)
+$(error BUILD_DIR is empty)
+endif
+ifneq ($(filter / . ./,$(strip $(BUILD_DIR))),)
+$(error BUILD_DIR must be a folder of its own, not "$(strip $(BUILD_DIR))")
+endif
+ifneq ($(filter ..,$(subst /, ,$(BUILD_DIR))),)
+$(error BUILD_DIR must not climb out with .., not "$(strip $(BUILD_DIR))")
+endif
+
+TRIPLE := $(shell $(CC) -dumpmachine)
+EXE :=
+SO := .so
+SHARED := -shared -fPIC
+PIC := -fPIC
+DL_LIBS := -ldl
+ifneq ($(findstring mingw,$(TRIPLE)),)
+EXE := .exe
+SO := .dll
+SHARED := -shared
+PIC :=
+DL_LIBS :=
+else ifeq ($(shell uname -s),Darwin)
+SO := .dylib
+SHARED := -dynamiclib -fPIC
+endif
+
+HARNESS := $(BUILD_DIR)/link_harness$(EXE)
+CORE    := $(BUILD_DIR)/link_test_libretro$(SO)
+OBJ_DIR := $(BUILD_DIR)/obj
+obj = $(addprefix $(OBJ_DIR)/,$(subst ../,__/,$(1:.c=.o)))
+
+HARNESS_SOURCES := link_harness.c link_scenario.c link_console.c
+LINK_SOURCES    := $(LRC)/link/link_bus.c $(LRC)/link/link_sched.c
+LIBCO_SOURCES   := $(LRC)/libco/libco.c
+LRC_SOURCES     := \
+	$(LRC)/dynamic/dylib.c \
+	$(LRC)/encodings/encoding_utf.c \
+	$(LRC)/encodings/encoding_xxh64.c \
+	$(LRC)/compat/fopen_utf8.c \
+	$(LRC)/compat/compat_strl.c \
+	$(LRC)/compat/compat_posix_string.c \
+	$(LRC)/compat/compat_strcasestr.c \
+	$(LRC)/file/file_path.c \
+	$(LRC)/file/file_path_io.c \
+	$(LRC)/file/rpng_file.c \
+	$(LRC)/formats/png/rpng_encode.c \
+	$(LRC)/encodings/encoding_crc32.c \
+	$(LRC)/encodings/encoding_deflate.c \
+	$(LRC)/features/features_cpu.c \
+	$(LRC)/memory/memdesc.c \
+	$(LRC)/streams/interface_stream.c \
+	$(LRC)/streams/memory_stream.c \
+	$(LRC)/streams/trans_stream.c \
+	$(LRC)/streams/trans_stream_pipe.c \
+	$(LRC)/streams/trans_stream_deflate.c \
+	$(LRC)/streams/file_stream.c \
+	$(LRC)/string/rstrtod.c \
+	$(LRC)/vfs/vfs_implementation.c \
+	$(LRC)/time/rtime.c
+CORE_SOURCES    := ../core/link_test_core.c
+SCENARIOS       := $(sort $(wildcard ../scenarios/*.scn))
+BAD_SCENARIOS   := $(sort $(wildcard ../scenarios/bad/*.scn))
+FAIL_SCENARIOS  := $(sort $(wildcard ../scenarios/fail/*.scn))
+STALE_SCENARIOS := $(sort $(wildcard ../scenarios/stale/*.scn))
+UNTICK          := s/ stamp [0-9a-f]* landing [0-9a-f]*//
+ALL_RUNS        := first again reversed shuffled from rewound
+
+# After a run that must fail, named $$what: it exited $(1), and its stderr,
+# in $$err, has $$why
+FAILED_AS = rc=$$?; cat "$$err"; \
+	[ $$rc -eq $(1) ] || { echo "check: $$what exited $$rc, not $(1)"; exit 1; }; \
+	grep -F -q -e "$$why" "$$err" || { echo "check: $$what did not say: $$why"; exit 1; }
+
+# The first run's lines, in the file named after it, that a rewound run
+# repeats: those before the frame it loads at, then those from the save on
+REWOUND = awk -v to="$$last" -v from="$$save" \
+	'NR == FNR { if ($$2 + 0 < to + 0) print; next } $$2 + 0 >= from + 0'
+
+# The runs $(3) of the scenario in $$scn, into $(1)/<its name>/<run>/,
+# with $(2) binding its names; the first failure stops them
+RUNS = name=`basename "$$scn" .scn`; out="$(1)/$$name"; \
+	save=`sed -n 's/^\([0-9][0-9]*\) save mid\( .*\)*$$/\1/p' "$$scn"`; \
+	[ -n "$$save" ] || { echo "$@: $$name has no save mid line"; exit 1; }; \
+	last=`sed -n 's/^expect-stuck \([0-9][0-9]*\)\( .*\)*$$/\1/p' "$$scn"`; \
+	[ -n "$$last" ] || last=`sed -n 's/^\([0-9][0-9]*\) end\( .*\)*$$/\1/p' "$$scn"`; \
+	[ "$$save" -lt "$$last" ] || { echo "$@: $$name saves at or after its last frame"; exit 1; }; \
+	flight=`sed -n 's/^\([0-9][0-9]*\) checkpoint in_flight\( .*\)*$$/\1/p' "$$scn"`; \
+	[ -z "$$flight" ] || [ "$$flight" = "$$save" ] \
+	   || { echo "$@: $$name's in_flight checkpoint is not at its save frame"; exit 1; }; \
+	untick=; grep -q '^option [0-9][0-9]* link_test_restart_ticks on\( .*\)*$$' "$$scn" \
+	   && untick='$(UNTICK)'; \
+	for run in $(3); do \
+	   case $$run in \
+	      first)    args="--out $$out/first" ;; \
+	      again)    args="--out $$out/again --expect $$out/first/trace.txt" ;; \
+	      reversed) args="--pick reversed --out $$out/reversed --expect $$out/first/trace.txt" ;; \
+	      shuffled) args="--pick shuffled:7 --out $$out/shuffled --expect $$out/first/trace.txt" ;; \
+	      from)     args="--from $$out/first/mid.state --out $$out/from --expect $$out/first/trace.txt"; \
+	                rm -f -- "$$out/from/mid.state" ;; \
+	      rewound)  args="--rewind $$out/first/mid.state --out $$out/rewound --expect $$out/first/trace.txt" ;; \
+	   esac; \
+	   rm -f -- "$$out/$$run/stuck.txt"; \
+	   echo "== $$name $$run"; \
+	   $(RUNNER) $(HARNESS) $(MIN_STACK) --scenario "$$scn" $(2) $$args \
+	      || { echo "$@: $$name $$run failed with exit $$?"; exit 1; }; \
+	   case $$run in \
+	      first) ;; \
+	      from) start=`sed -n '1s/^F \([0-9]*\) .*/\1/p' "$$out/from/trace.txt"`; \
+	         [ "$$start" = "$$save" ] || { echo "$@: $$name from started at frame $$start, not $$save"; exit 1; }; \
+	         [ ! -e "$$out/from/mid.state" ] || { echo "$@: $$name from ran its save line again"; exit 1; }; \
+	         want=`awk -v from="$$save" '$$2 + 0 >= from + 0' "$$out/first/messages.log" \
+	            | sed "$$untick" | cksum`; \
+	         got=`sed "$$untick" "$$out/from/messages.log" | cksum`; \
+	         [ "$$want" = "$$got" ] ;; \
+	      rewound) $(REWOUND) "$$out/first/trace.txt" "$$out/first/trace.txt" \
+	            | cmp -s - "$$out/rewound/trace.txt" \
+	            || { echo "$@: $$name rewound: trace.txt is not the first run's to frame $$last, then from frame $$save"; exit 1; }; \
+	         want=`$(REWOUND) "$$out/first/messages.log" "$$out/first/messages.log" \
+	            | sed "$$untick" | cksum`; \
+	         got=`sed "$$untick" "$$out/rewound/messages.log" | cksum`; \
+	         ( cd "$$out/first" && for png in */c*.png; do \
+	            [ ! -e "$$png" ] || cmp -s "$$png" "../rewound/$$png" \
+	               || { echo "$@: $$name rewound: $$png differs from the first run's"; exit 1; }; \
+	         done ) || exit 1; \
+	         [ "$$want" = "$$got" ] ;; \
+	      *) cmp -s "$$out/first/messages.log" "$$out/$$run/messages.log" ;; \
+	   esac || { echo "$@: $$name $$run: messages.log differs from the first run's"; exit 1; }; \
+	   [ ! -e "$$out/first/stuck.txt" ] || cmp -s "$$out/first/stuck.txt" "$$out/$$run/stuck.txt" \
+	      || { echo "$@: $$name $$run: stuck.txt differs from the first run's"; exit 1; }; \
+	   [ -z "$$flight" ] || grep -q '^msg ' "$$out/$$run/in_flight/bus.txt" \
+	      || { echo "$@: $$name $$run: no message in flight at the save"; exit 1; }; \
+	done
+
+BASE_CFLAGS  := -O2 -g1 -I$(LRC)/include
+OWN_CFLAGS   := $(BASE_CFLAGS) -std=c89 -pedantic -Wall -Wextra -Werror \
+                -Wdeclaration-after-statement -Wframe-larger-than=4096
+LINK_CFLAGS  := $(BASE_CFLAGS) -std=c89 -pedantic -Wall -Wextra -Werror \
+                -Wdeclaration-after-statement
+LIBCO_CFLAGS := $(BASE_CFLAGS) -std=c89 -Wall -Wextra -Werror \
+                -DLIBCO_MP -D_GNU_SOURCE -DHAVE_POSIX_MEMALIGN=1
+LRC_CFLAGS   := $(BASE_CFLAGS) -std=gnu99 -Wall -pedantic -DHAVE_DYNAMIC
+
+$(call obj,$(HARNESS_SOURCES)): FLAGS := $(OWN_CFLAGS) -DHAVE_DYNAMIC
+$(call obj,$(CORE_SOURCES)):    FLAGS := $(OWN_CFLAGS) $(PIC)
+$(call obj,$(LINK_SOURCES)):    FLAGS := $(LINK_CFLAGS)
+$(call obj,$(LIBCO_SOURCES)):   FLAGS := $(LIBCO_CFLAGS)
+$(call obj,$(LRC_SOURCES)):     FLAGS := $(LRC_CFLAGS)
+$(call obj,$(HARNESS_SOURCES)): link_scenario.h link_console.h
+
+ifneq ($(SANITIZER),)
+SAN_FLAGS := -fsanitize=$(SANITIZER) -fno-omit-frame-pointer
+LDFLAGS   += -fsanitize=$(SANITIZER)
+MIN_STACK := --min-stack 8388608
+endif
+RUNNER ?=
+
+all: $(HARNESS) $(CORE)
+
+.SECONDEXPANSION:
+$(OBJ_DIR)/%.o: $$(subst __/,../,$$*).c
+	@mkdir -p $(@D)
+	$(CC) -c -o $@ $< $(FLAGS) $(SAN_FLAGS) $(CFLAGS)
+
+$(HARNESS): $(call obj,$(HARNESS_SOURCES) $(LINK_SOURCES) $(LIBCO_SOURCES) $(LRC_SOURCES))
+	$(CC) -o $@ $^ $(LDFLAGS) $(DL_LIBS)
+
+$(CORE): $(call obj,$(CORE_SOURCES))
+	$(CC) $(SHARED) -o $@ $^ $(LDFLAGS)
+
+check: all
+	@for scn in $(SCENARIOS); do \
+	   $(call RUNS,$(BUILD_DIR)/out,--path test=$(CORE),$(ALL_RUNS)); \
+	done
+	@for pair in spans_waiting:340 spans_membership:300; do \
+	   name=$${pair%%:*}; want=$${pair#*:}; trace="$(BUILD_DIR)/out/$$name/first/trace.txt"; \
+	   n=`grep -c '^F [0-9]* C 0 N ' "$$trace"`; \
+	   off=`awk '$$3 == "C" && $$4 == 0 && $$6 != $$2' "$$trace" | head -n 1`; \
+	   [ "$$n" = "$$want" ] && [ -z "$$off" ] \
+	      || { echo "check: $$name: console 0 finished $$n frames, not one a step: $$off"; exit 1; }; \
+	done
+	@grep -q '^c1 frame [0-9]* in_frame 1$$' "$(BUILD_DIR)/out/spans_waiting/first/parked/consoles.txt" \
+	   || { echo "check: spans_waiting: console 1 is not parked at checkpoint parked"; exit 1; }
+	@out="$(BUILD_DIR)/out/spans_membership/first"; \
+	for pin in in_flight:c2:1 left:c2:1 back:c2:1 plugged:c1:1 pull:c1:0 pull:c2:1; do \
+	   at=$${pin%%:*}; c=$${pin#*:}; in=$${c#*:}; c=$${c%%:*}; \
+	   grep -q "^$$c frame [0-9]* in_frame $$in$$" "$$out/$$at/consoles.txt" \
+	      || { echo "check: spans_membership: $$c is not in_frame $$in at checkpoint $$at"; exit 1; }; \
+	done
+	@for at in in_flight last; do \
+	   for c in 1 2; do \
+	      grep -q "^c$$c frame [0-9]* in_frame 1$$" \
+	         "$(BUILD_DIR)/out/spans_save_in_advance/first/$$at/consoles.txt" \
+	         || { echo "check: spans_save_in_advance: console $$c is not parked at checkpoint $$at"; \
+	            exit 1; }; \
+	   done; \
+	done
+	@trace="$(BUILD_DIR)/out/two_spans/first/trace.txt"; \
+	n=`grep -c '^F [0-9]* C 1 N ' "$$trace"`; \
+	last=`grep '^F [0-9]* C 1 N ' "$$trace" | tail -n 1 | cut -d ' ' -f 1-6`; \
+	[ "$$n" = 598 ] && [ "$$last" = "F 599 C 1 N 597" ] \
+	   || { echo "check: two_spans: console 1 finished $$n frames, the last $$last;" \
+	      "598 wanted, the last F 599 C 1 N 597"; exit 1; }
+	@mkdir -p "$(BUILD_DIR)/out/bad" "$(BUILD_DIR)/out/fail"; \
+	for scn in $(BAD_SCENARIOS) $(FAIL_SCENARIOS); do \
+	   name=`basename "$$scn" .scn`; kind=`dirname "$$scn"`; kind=`basename "$$kind"`; \
+	   case $$kind in bad) want=2 ;; *) want=1 ;; esac; \
+	   what="$$kind/$$name"; err="$(BUILD_DIR)/out/$$what.err"; \
+	   why=`sed -n 's/^# error: //p' "$$scn"`; \
+	   [ -n "$$why" ] || { echo "check: $$what has no # error: line"; exit 1; }; \
+	   echo "== $$what, exit $$want wanted"; \
+	   $(RUNNER) $(HARNESS) --scenario "$$scn" --path test=$(CORE) --out "$(BUILD_DIR)/out/$$what" \
+	      2>"$$err"; \
+	   $(call FAILED_AS,$$want); \
+	done
+	@head -c 100 "$(BUILD_DIR)/out/two_unequal/first/mid.state" > "$(BUILD_DIR)/out/bad.state" \
+	   || { echo "check: two_unequal wrote no mid.state"; exit 1; }; \
+	for run in truncated mismatched; do \
+	   case $$run in \
+	      truncated)  scn=two_unequal; state="$(BUILD_DIR)/out/bad.state"; \
+	                  why="bad state: truncated" ;; \
+	      mismatched) scn=ring_three;  state="$(BUILD_DIR)/out/two_unequal/first/mid.state"; \
+	                  why="bad state: a state of another scenario" ;; \
+	   esac; \
+	   what="$$scn --from $$run state"; err="$(BUILD_DIR)/out/bad/$$run.err"; \
+	   echo "== $$scn --from $$state, exit 2 wanted"; \
+	   $(RUNNER) $(HARNESS) --scenario "../scenarios/$$scn.scn" --path test=$(CORE) \
+	      --from "$$state" --out "$(BUILD_DIR)/out/bad/$$run" 2>"$$err"; \
+	   $(call FAILED_AS,2); \
+	done
+	@edited="$(BUILD_DIR)/out/fail/edited.txt"; err="$(BUILD_DIR)/out/fail/edited.err"; \
+	what="two_unequal --expect an edited trace"; why="trace differs at frame 60 console 1:"; \
+	sed 's/^\(F 60 C 1 N [0-9]* V \)[0-9a-f]*/\1edited/' "$(BUILD_DIR)/out/two_unequal/first/trace.txt" \
+	   > "$$edited"; \
+	grep -q '^F 60 C 1 N [0-9]* V edited ' "$$edited" || { echo "check: no frame 60 line of console 1 to edit"; exit 1; }; \
+	echo "== $$what, exit 1 wanted"; \
+	$(RUNNER) $(HARNESS) --scenario ../scenarios/two_unequal.scn --path test=$(CORE) \
+	   --expect "$$edited" --out "$(BUILD_DIR)/out/fail/edited" 2>"$$err"; \
+	$(call FAILED_AS,1)
+	@for scn in $(STALE_SCENARIOS); do \
+	   $(call RUNS,$(BUILD_DIR)/out/stale,--path test=$(CORE),first from); \
+	   what="stale/$$name rewound"; err="$$out/rewound.err"; \
+	   why=`sed -n 's/^# error: //p' "$$scn"`; \
+	   [ -n "$$why" ] || { echo "check: stale/$$name has no # error: line"; exit 1; }; \
+	   echo "== $$what, exit 1 wanted"; \
+	   $(RUNNER) $(HARNESS) $(MIN_STACK) --scenario "$$scn" --path test=$(CORE) \
+	      --rewind "$$out/first/mid.state" --expect "$$out/first/trace.txt" \
+	      --out "$$out/rewound" 2>"$$err"; \
+	   $(call FAILED_AS,1); \
+	done
+
+proof: $(HARNESS)
+	@scn='$(PROOF)'; [ -n "$$scn" ] || { echo "proof: PROOF names no scenario"; exit 2; }; \
+	$(call RUNS,$(BUILD_DIR)/proof,$(foreach b,$(BIND),--path '$(b)'),$(ALL_RUNS))
+
+clean:
+	build='$(BUILD_DIR)'; rm -rf -- "$${build:?}"
+
+.PHONY: all check clean proof

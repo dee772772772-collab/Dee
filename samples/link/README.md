@@ -1,0 +1,426 @@
+# Link harness and test core
+
+The link harness runs the consoles of a scenario on one link bus, frame by
+frame, and checks that every run of the scenario gives the same result. Each
+console loads its own copy of a core. The test core is a small deterministic
+machine on the link interface: core options set its ports, clocks, promises
+and sends, and it logs an error whenever the bus breaks a promise the header
+makes to it. No games, BIOS, display or sound are needed, and nothing reads a
+clock: a run goes as fast as it can.
+
+From the repository root, with GCC and GNU Make:
+
+```sh
+make -C samples/link/harness check
+make -C samples/link/harness check SANITIZER=address,undefined BUILD_DIR=build-sanitized
+```
+
+For Windows, built with mingw-w64 and run under Wine:
+
+```sh
+make -C samples/link/harness check CC=x86_64-w64-mingw32-gcc RUNNER=wine BUILD_DIR=build-windows
+```
+
+Everything built, and every run's output, goes under `BUILD_DIR` (`build` by
+default); a run's output is in `out/<scenario>/<run>/`.
+
+## The six runs
+
+`check` runs each scenario in `scenarios/` six times:
+
+- `first`, whose trace the other runs are compared with;
+- `again`, the same run again;
+- `reversed`, where the scheduler resumes the highest-numbered console that
+  can run, not the lowest;
+- `shuffled`, in a seeded shuffled order;
+- `from`, in a new process from the state the first run saved at its
+  `save mid` line;
+- `rewound`, which runs to the scenario's last frame, loads that state into
+  the running session and runs on from the `save mid` line.
+
+Each later run must match the first run's trace line for line and write the
+same `messages.log` and `stuck.txt`. The `from` run must start at the frame
+of the `save mid` line without running that line again. The `rewound` run
+must give the first run's trace and `messages.log` up to the frame it loads
+at, then again from the `save mid` line on, and leave each checkpoint's
+pictures as the first run's. In a scenario that sets
+`link_test_restart_ticks` on, the `messages.log` of the `from` and `rewound`
+runs is compared without the stamps and landings, since the load renumbers
+that core's ticks; the trace compares them relative to each port's anchor. A
+scenario whose save is taken inside an exchange says so with a
+`checkpoint in_flight` line right after its `save mid` line, and that
+checkpoint's `bus.txt` must list a message in every run.
+
+A save can come while consoles are inside a frame, parked in an advance, if
+the core of each of them sets `RETRO_LINK_SAVE_IN_ADVANCE`. The state then
+holds each console's own frame count, whether it is inside an advance and the
+audio its frame made before the save. The `from` run starts such a console
+inside that advance: its core makes the advance again when it next runs, and
+the frame's audio hash goes on from the kept audio. The `rewound` run first
+abandons the frames of the consoles inside one at its last step: the bus
+releases them, each core ends its frame, and an abandoned frame leaves no
+trace line, audio or picture. Every run abandons them the same way before it
+unloads the cores.
+
+Some scenarios are checked further. In `spans_waiting` and
+`spans_membership` console 0 must finish one frame every step; in
+`spans_waiting` console 1 must be inside a frame at checkpoint `parked`,
+in `spans_save_in_advance` consoles 1 and 2 at checkpoints `in_flight`
+and `last`, and in `spans_membership` console 2 at checkpoints
+`in_flight`, `left`, `back` and `pull`, and console 1 at `plugged`
+but not at `pull`; in `two_spans` console 1 must finish 598 frames
+to console 0's 600, the last of them its frame 597 in step 599.
+
+Then the runs that must fail: every scenario in `scenarios/bad/`, a truncated
+state and a state of another scenario must each exit 2, and every scenario in
+`scenarios/fail/` and a run against an edited trace (the first run of
+`two_unequal` with the picture hash of console 1's line in step 60 changed)
+must each exit 1. Each must also print its error: the one a scenario's
+`# error: <text>` line gives, with its line number where it has one.
+
+Right after its load, before any core runs again, a `from` or `rewound` run
+saves each console's state again, as a frontend may while paused. The run
+fails when those bytes are not the state the console loaded, naming the
+console and the first byte that differs, or when a core calls `send_msg`,
+`recv_msg`, `peek`, `advance` or `advance_multi` while saving, which the bus
+counts as `misplaced_call`. An `attach`, `detach` or `peers` call on the
+console's own handle is not counted then. A field that a load leaves stale
+and the next `retro_run` overwrites shows there and nowhere else.
+
+A new process starts every field of a core at its first value, so the
+`from` run passes a core whose `retro_unserialize` leaves a field alone
+that is still at that value at the save. The `rewound` run loads into cores
+that have run to the scenario's end, where such a field has moved on. Every
+scenario in `scenarios/stale/` has such a core: its `from` run must pass,
+and its `rewound` run must exit 1 and print the error its `# error:` line
+gives.
+
+`make proof` makes the same six runs, with the same comparisons, of one
+scenario that binds real cores, such as those in `proofs/`. It builds only
+the harness, passes each `BIND` word (`NAME=FILE`, no spaces) as a `--path`
+and writes the runs to `proof/<scenario>/<run>/` under `BUILD_DIR`.
+`proofs/README.md` says how to run those.
+
+```sh
+make -C samples/link/harness proof PROOF=/abs/path/scenario.scn \
+   BIND='core=/abs/path/core_libretro.so rom=/abs/path/game.rom'
+```
+
+## Running the harness
+
+```
+link_harness --scenario FILE --out DIR [--path NAME=FILE]...
+             [--pick lowest|reversed|shuffled:SEED]
+             [--from STATE | --rewind STATE] [--expect TRACE]
+             [--min-stack BYTES]
+```
+
+- `--path NAME=FILE` binds a name the scenario uses for a core, ROM, save or
+  system folder. An unbound name is the file of that name beside the
+  scenario. `check` binds `test` to the test core it built.
+- `--pick` sets the order in which the scheduler resumes consoles that can
+  run.
+- `--from STATE` starts from a state a `save` line wrote. The state is
+  checked against the scenario before anything runs. Right after the load,
+  each console's state is saved again: it must be the state the console
+  loaded, and saving it must not call `send_msg`, `recv_msg`, `peek`,
+  `advance` or `advance_multi` (`attach`, `detach` and `peers` on its own
+  handle are not checked).
+- `--rewind STATE` runs from the first frame to the scenario's last frame
+  edge, before the frame of its `end` line or of its `expect-stuck` line.
+  There, in place of that edge's lines, it abandons the frame of each console
+  inside one, loads the state into the running session, the bus's contents
+  and each console's state into its core, saves each console's state again
+  and goes on just after the `save` line that wrote the state, as a `--from`
+  run does. A state the bus or a core refuses there fails the run.
+- `--expect TRACE` compares the trace with an earlier run's, from this run's
+  first frame, and stops at the first difference. After a `--rewind` load
+  it goes on from the lines of the state's frame.
+- `--min-stack` gives every console at least this much stack. Sanitizer
+  builds use 8 MiB.
+
+The exit code is:
+
+- 0 when the run reached its `end` line, every `expect` held, no core
+  logged an error, not even finishing a frame abandoned at the close, the
+  bus counts and the frame of any release were those the scenario
+  expects, every compared trace line matched, every console
+  that ran the frame before a checkpoint kept its picture, each state saved
+  again right after a load was the state loaded, with no `send_msg`,
+  `recv_msg`, `peek`, `advance` or `advance_multi` call, and no
+  core, ROM, save or state file the run read has changed.
+- 1 when any of those failed. The first trace difference is printed as
+  `trace differs at frame F console C: expected <line> got <line>`.
+- 2 for a usage or input error: an unknown option, a scenario syntax error
+  (with its line number), an unbound name, a missing file, or a state that is
+  bad or belongs to another scenario. Nothing has run.
+
+## Scenarios
+
+A scenario names its consoles and their options, then says what happens at
+which frame. `#` starts a comment.
+
+```
+calendar <sec> <utc_offset>         the calendar time the cores start at
+system <name>                       the system folder (else an empty out/system/)
+console <n> core=<name> [rom=<name>] [save=<name>] [stack=<bytes>]
+option <n> <key> <value>            a core option of console n
+input <n> <port> <file>             an input script for an input port of console n
+expect-count <counter> <value>      a bus count the run ends with
+expect-stuck <frame>                the run ends in a release in this frame
+<frame> cable <c>:<p> <c>:<p>
+<frame> uncable <c>:<p>
+<frame> hold <c>
+<frame> unhold <c>
+<frame> reset <c>
+<frame> save <name>                 writes <name>.state
+<frame> checkpoint <name>           writes <name>/
+<frame> expect <c> save|rtc|system|video <offset> <byte>
+<frame> expect <c> addr <address> <byte>
+<frame> end
+```
+
+Consoles are numbered from 0 without gaps. A scenario's frames are steps,
+counted in console 0's frames. Frame lines come in frame order and act in
+file order at the edge before their step runs, so frame 0's act once every
+core is loaded, and an `expect`, `save` or `checkpoint` at frame F sees
+the session after F steps. Step F runs console 0 from its edge F to its edge
+F + 1, and every other console to its own first edge at or after that
+instant, or until it is parked inside the frame that crosses it, waiting on
+a peer. A console whose frame span is not known yet, at step 0 or after a
+join, is run one frame; when that leaves console 0 short of its edge, the
+step runs again to the edges the spans now known give. With equal spans
+every console finishes one frame a step. A run from a state starts just
+after the `save` line that wrote it: the lines before that line are in the
+state, and the lines after it at the same frame still act. A `--rewind` load
+goes on from there too, and the lines after it act again; the bus is then as
+the state has it, with the cables and holds of the save. A frame has at most
+one `save` line. With `expect-stuck F`, no line but `end` comes after frame
+F, where the run ends.
+
+At an edge where a console is inside a frame, a `save` line fails the run
+unless that console's core set `RETRO_LINK_SAVE_IN_ADVANCE`, and a `reset`
+line fails it, as does an `expect` line that reads `save`, `rtc`,
+`system` or `video`: the harness calls no entry point of a core inside a
+frame but `retro_serialize_size` and `retro_serialize`. An `expect ... addr`
+line reads the copy of the memory map and is allowed. A checkpoint's
+`consoles.txt` says which consoles are inside a frame there.
+
+A counter not named in an `expect-count` line must end at 0. The counters are
+`lowered_promise`, `low_stamp`, `request_past_promise`,
+`request_past_frame_end`, `request_past_earliest`, `skipped_publish`,
+`left_out` and `misplaced_call`. A membership line the bus refuses, or an
+option its core did not declare, fails the run. An input script has a
+`<frame> <hex joypad mask>` line for each change, held until the next, its
+frames counted in the console's own frames.
+
+An `expect <c> addr` line reads the byte at an address of the console's
+own address space, given in decimal, through the memory map its core gave
+with `SET_MEMORY_MAPS`. The harness keeps a copy of the map, which a later
+call replaces, and completes it as RetroArch does, through libretro-common's
+`memory/memdesc.h`: a descriptor without a `select` gets one from its
+`len` and `disconnect`, one without a `len` gets one, and address bits
+too high to reach its memory become `disconnect` bits. It stops at the
+first descriptor it cannot complete and leaves those after it as they
+were. Then the first descriptor that claims the address decides. One with
+a `select` claims the addresses whose `select` bits equal its `start`'s
+and whose place is below `len`, the place being the address less `start`
+with each `disconnect` bit taken out and the bits above it moved down. One
+left without a `select` claims those from `start` up to `start + len`,
+at the address less `start`. The byte is at that place after
+`ptr + offset`. An address that no descriptor claims, or that one with a
+NULL `ptr` claims, fails the run.
+
+The scenarios here:
+
+- `two_unequal`: two consoles with unequal rates, steps and lookaheads, one
+  of them with a save and an input script.
+- `capped_step`: two ports on each console, where a step's grant can fall a
+  tick short of its end.
+- `four_one_bus`: four consoles chained on one bus.
+- `ring_three`: three consoles with two ports each, cabled in a ring, and an
+  uncabled third port.
+- `radio_three`: three radios on a shared medium.
+- `membership`: a cable pulled and plugged back in, a core's own detach and
+  re-attach, and a hold with messages for the held console.
+- `renumber`: a console whose ticks restart at every load and move at every
+  reset.
+- `repairs`: a core that breaks the rules the bus repairs, and skips a
+  frame-end publish.
+- `broken_never_advance` and `broken_no_progress`: broken cores, which end
+  in a release.
+- `save_frame`: lines before and after a save line at its frame.
+- `save_then_hold`: a hold after the save line at its frame, so a run from
+  the state holds a console it has just loaded.
+- `dupe_checkpoint`: a dupe in the frame before a checkpoint, which keeps the
+  picture of the frame before that.
+- `last_checkpoint`: a checkpoint at the last frame, whose pictures the
+  `rewound` run must not show at the checkpoint after its load.
+- `memory_map`: bytes read at addresses through the test core's memory
+  map, and one of them by region as well.
+- `corners`: the interface's corners at 60000/1001 frames a second: empty
+  and largest payloads, every undefined flag bit set, radios that join no
+  bus, and a cable pulled after the save, plugged back and pulled again.
+- `lan_eight`: eight consoles on one Ethernet medium with no cable line,
+  sending full Ethernet frames, half to every console and half to one.
+- `two_spans`: two consoles of different frame rates on one cable.
+- `spans_waiting`: a console nearly three times as fast as console 0,
+  whose span step 0 does not know, so that step runs again; it ends most
+  steps inside a frame.
+- `spans_lookahead_zero`: a port that promises no step ahead beside a peer
+  of another span.
+- `spans_save_in_advance`: a save and checkpoints with two consoles inside
+  a frame, as at the last step, whose input scripts give each frame around
+  the save a mask of its own.
+- `spans_membership`: membership changes between consoles of three spans: a
+  cable plugged with a console inside a frame and a save before the join it
+  makes, a cable pulled, a hold, a port that leaves a shared medium and
+  joins it again, and a late join that makes a step run again.
+- `unhold_dupe`: a dupe right after a hold ends.
+- `bad/`: scenarios the harness refuses before anything runs.
+- `fail/`: scenarios that run and fail: a core that logs an error, one that
+  logs it while it finishes a frame abandoned at the close, a count the
+  bus does not reach, an `expect` line that does not hold, a release the
+  scenario does not expect, two dupes in a row before a checkpoint,
+  addresses the memory map does not map, a frame rate that makes a port's
+  frame no whole number of ticks, and a `save`, a `reset` and an `expect`
+  line with a console inside a frame.
+- `stale/`: scenarios whose `from` run passes and whose `rewound` run
+  fails: a core that keeps a latch over a load, one whose save right after a
+  load writes a copy the load left stale, one whose save there makes a link
+  call, and one that keeps over a load a latch that a release sets.
+
+## Output
+
+- `trace.txt`, for each step a line for each frame a console finished in it,
+  by console and then frame, N being the console's own frame; `HELD` for a
+  held console, which finishes none; no line for a console that spent the
+  step inside a frame; then a line for the bus:
+
+  ```
+  F <step> C <n> N <frame> V <hex> A <hex> S <hex>
+  F <step> C <n> HELD
+  F <step> BUS <hex>
+  ```
+
+  V, A and S are the xxh64 of the picture rows, the audio and the
+  `retro_serialize` output; BUS hashes the bus contents with every tick
+  taken from its port's anchor, so a core that renumbers its ticks on a load
+  still hashes the same.
+- `messages.log`, a line for each message sent, by step, receiving port,
+  sending port and send order:
+  `F <step> <c>:<p> -> <c>:<p> stamp <hex> landing <hex> len <n> head <hex>`.
+  A message with no landing by the step's end, such as one dropped when
+  sent, shows `ffffffffffffffff`.
+- `<name>.state` for each `save` line, version 2: the frame, a hash of the
+  scenario file, for each console its core's state, its own frames
+  finished, whether it is inside an advance and the audio of that frame
+  before the save, then the bus contents.
+- `<name>/` for each `checkpoint`: `c<n>.png`, each console's picture of the
+  last frame it finished, or over a dupe of the frame before, for each
+  console not held that has finished one since it started, loaded or was
+  held; `bus.txt`, the bus contents; `counts.txt`, the bus counts;
+  `consoles.txt`, a line `c<n> frame <frames finished> in_frame <0|1>` for
+  each console, from which a scenario's steps are chosen.
+- `stuck.txt` after a release: each console that was parked, with the port
+  and peer that bound it, or `no progress` for one parked for advancing
+  without progress.
+- `c<n>/`, the console's copy of its core, and `c<n>/save/`, its save
+  folder with a copy of its save. Cores, ROMs and saves are read, never
+  written.
+- `c<n>/resaved.state`, only when a console's state saved again right
+  after a load is not the state it loaded: the bytes it saved.
+
+## Test core options
+
+The test core is built as `link_test_libretro.so`, or `.dll` on Windows.
+`P` is a port number, 0 to 2.
+
+| Option | Values | Default |
+|---|---|---|
+| `link_test_ports` | 1-3 | 1 |
+| `link_test_fps` | frames a second, `N` or `N/D` | 60 |
+| `link_test_rate_P` | ticks a second; with `link_test_fps` N/D, rate * D / N whole | 61440 |
+| `link_test_steps` | steps a frame, 1-64 | 16 |
+| `link_test_lookahead_P` | steps the promise runs ahead, 0-64 | 1 |
+| `link_test_protocol_P` | protocol id | test-cable |
+| `link_test_max_ports_P` | 0-255 | 2 |
+| `link_test_shared_P` | off, on | off |
+| `link_test_send_P` | none, broadcast, or an index 0-254 | broadcast |
+| `link_test_seed` | a number | 1 |
+| `link_test_send_frames` | `A-B[,A-B]...`, the frames that may send | 0-999999 |
+| `link_test_payload_len` | `seeded`, or a payload length 0-4096 for every message | seeded |
+| `link_test_dupe_frames` | `A-B[,A-B]...`, the frames that pass no picture (dupes); set, the core needs `GET_CAN_DUPE` | empty |
+| `link_test_detach_P`, `link_test_reattach_P` | the frame in whose `retro_run` it happens, or -1 | -1 |
+| `link_test_restart_ticks` | off, on | off |
+| `link_test_extra_flags` | off, on: every undefined bit set in its port and core flags | off |
+| `link_test_save_in_advance` | off, on | off |
+| `link_test_mode` | conform, nonconform, never_advance, no_progress, stale_load, stale_save, stale_send, stale_release, release_error | conform |
+| `link_test_bad_frame` | the first frame of the mode | 0 |
+
+In each `retro_run` the core advances its ports at the frame start, at each
+of its steps and at the frame end. It takes every message it can, applies
+each one once it has passed the message's landing tick, and on seeded
+events sends a payload made from its state, stamped at its promise. With
+`link_test_restart_ticks` on, its ticks start from a new number after every
+load and move at every reset, while its saved state stays the same.
+
+A `seeded` payload is 8 to 64 bytes long, by the seed; a
+`link_test_payload_len` of 0 sends a NULL buffer. In `conform` mode the core
+also checks, after each advance and without changing its state, the calls a
+core may make with NULL arguments: `peek` with every out argument NULL
+agrees with a full peek, `recv_msg` with `len` NULL takes nothing, messages
+are taken with `tick` and `from` NULL after a peek, and `peers` with `count`
+NULL agrees with a full call. A failed check is a logged error.
+
+With `link_test_save_in_advance` on, the core sets
+`RETRO_LINK_SAVE_IN_ADVANCE`: its state holds the advance it is inside,
+and its first `retro_run` after a load makes that advance again and goes
+on from there. It then also sends 16 audio frames at each of its steps, so a
+save inside a frame has audio of that frame to keep, and folds its input
+into its state at each step, so a frame finished after a load must get that
+frame's input. With `link_test_restart_ticks`, `nonconform` or `no_progress`
+it logs an error.
+
+From `link_test_bad_frame` on, the modes break the rules:
+
+- `nonconform`: in every frame it lowers its promise, stamps a message below
+  it, asks one step past it and asks past its frame end, each once and in a
+  call of its own. In the fourth frame of the mode it makes no frame-end
+  publish. It starts at frame 1 or later.
+- `never_advance`: it makes no advance at all.
+- `no_progress`: in that frame alone, it advances again and again without
+  progress until the bus is released.
+- `stale_load`: it sets a latch, and while the latch is set it folds the
+  frame number into its state every frame. The latch is in no save state,
+  and no load clears it.
+- `stale_save`: it keeps a copy of its state hash as each `retro_run`
+  leaves it, and `retro_serialize` writes the copy in place of the hash.
+  No load refreshes the copy.
+- `stale_send`: it keeps the same copy, and `retro_serialize` sends a
+  message when the copy is not its state hash: a link call outside
+  `retro_run`.
+- `stale_release`: an advance that reports `RETRO_LINK_WAKE_DETACHED` sets
+  a latch, and while the latch is set it folds the frame number into its
+  state every frame. The latch is in no save state, and no load clears it.
+- `release_error`: an advance that reports `RETRO_LINK_WAKE_DETACHED`
+  logs an error.
+
+Its system RAM, for `expect` lines: 0x00-0x07 the state hash; 0x08 the ports
+attached; 0x09-0x0B each port's peer count; 0x0C-0x0E each port's index, 255
+when it is cabled to nothing; 0x0F the errors it logged; 0x10-0x13 the
+messages received and 0x14-0x17 those sent, little-endian; 0x18 and 0x19 the
+topology and detached reports it was given.
+
+Its memory map, for `expect ... addr` lines, gives five views of that RAM:
+0x10000000-0x1000003F maps all of it; every address from 0x20000000 to
+0x2FFFFFFF maps its bytes 8-15, through a `select` of 0xF0000000, an
+`offset` of 8 and a `len` of 8, which clears the address's high bits;
+0x30000000-0x3000000F has no memory; every address from 0x40000000 to
+0x4FFFFFFF maps bytes 8-15 again in the same way, but with a `disconnect`
+of 2, so address bit 1 is ignored and the bits above it move down; and
+from 0x60000000, bytes 8-15 once more through a descriptor with no
+`select`, a `len` of 8 and a `disconnect` of 2, which RetroArch reads as
+claiming the addresses up to 0x6000000D whose bit 1 is clear. The core
+builds the map on its stack and clears it after the call, so a frontend
+must keep a copy.
