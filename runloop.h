@@ -1207,6 +1207,9 @@ bool runloop_get_replay_path(char *path, size_t len, int slot);
 
 void runloop_state_free(runloop_state_t *runloop_st);
 
+void runloop_path_content_dir_name(settings_t *settings, bool subfolders,
+      char *s, const char *content_path, size_t len);
+
 void runloop_path_set_redirect(settings_t *settings, const char *a, const char *b);
 
 void runloop_path_set_special(char **argv, unsigned num_content);
